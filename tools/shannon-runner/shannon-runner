@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# shannon-runner — Bash wrapper for Shannon (AI pentester) — LAB ONLY, MAX by default.
+# Uzzy's Linux lab tools. Linux only: Bash + npx + Docker. No GUI, no Windows.
+#
+# Shannon itself is run with npx:  npx @keygraph/shannon@latest start -u <url> -r <repo>
+# This wrapper ONLY adds: a hard scope lock, Docker/npx checks, and a
+# log + Markdown summary in ./reports/ . It never attacks a non-lab URL.
+#
+# Usage:
+#   shannon-runner --url http://localhost:5000 --repo /path/to/shop --max
+#   shannon-runner --url http://localhost:5000 --safe --dry-run
+#   shannon-runner --url http://localhost:5000 --scope scope.txt
+#
+# Modes (MAX is the DEFAULT — no flag needed):
+#   --max / --aggressive   MAX aggressive Shannon run (default)
+#   --safe                 Gentle mode (only if you ask for it)
+#   --dry-run              Print the exact npx command that WOULD run, run nothing
+#
+# Scope lock (checked FIRST, before any docker/npx call):
+#   Allowed: localhost, 127.0.0.1, 172.20.0.0/16, or a host listed in
+#   scope.txt / scope.example.txt. Anything else:
+#       OUT OF SCOPE — LAB ONLY   (stderr, exit 1)
+#
+# Exit codes:
+#   0  ok (or dry-run printed the command)
+#   1  out of scope, or missing/invalid arguments
+#   2  Docker not running, or npx missing (real run only — dry-run skips these)
+
+set -u   # fail on unset variables (do NOT use `set -e`: we need Shannon's exit code)
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+URL=""
+REPO=""
+SCOPE_FILE=""
+MODE="MAX"
+DRY_RUN=0
+EXTRA_ARGS=()   # anything else is passed straight through to the npx command
+
+# ---------------------------------------------------------------------------
+# Help screen
+# ---------------------------------------------------------------------------
+show_help() {
+    cat <<'EOF'
+shannon-runner — run Shannon (AI pentester) against your OWN lab shop only.
+
+USAGE:
+  shannon-runner --url <lab-url> [--repo <path>] [--max|--aggressive|--safe]
+                 [--dry-run] [--scope <file>] [extra args passed to Shannon]
+
+OPTIONS:
+  --url <url>        Lab target URL. REQUIRED.
+                     Only localhost, 127.0.0.1, 172.20.0.0/16, or a host
+                     listed in scope.txt / scope.example.txt is allowed.
+  --repo <path>      Path to the lab shop source code (passed as -r to Shannon).
+                     Optional — omit it to run Shannon without a repo.
+  --max, --aggressive
+                     MAX aggressive mode. This is the DEFAULT — no flag needed.
+  --safe             Gentle mode. Only use this if you ask for it.
+  --dry-run          Print the exact npx command that WOULD run and exit 0.
+                     Runs NOTHING, sends no requests, never calls npx/docker.
+                     The scope check still runs first.
+  --scope <file>     Scope file to read extra allowed hosts from.
+                     Default: ./scope.txt, then ./scope.example.txt (if present).
+  --help, -h         Show this help and exit.
+  <anything else>    Passed through unchanged to the Shannon npx command.
+
+EXAMPLES:
+  shannon-runner --url http://localhost:5000 --repo ~/lab/shop --max
+  shannon-runner --url http://localhost:5000 --safe --dry-run
+  shannon-runner --url http://172.20.0.5:5000 --repo ~/lab/shop
+
+WHAT IT RUNS (real mode):
+  npx @keygraph/shannon@latest start -u <url> [-r <repo>] [extra args]
+  Output is saved to:  reports/shannon-YYYY-MM-DD-HHMMSS.log
+  Summary is saved to: reports/shannon-YYYY-MM-DD-HHMMSS.md
+
+SAFETY:
+  Lab only. If the URL is not a lab host, this script prints
+  "OUT OF SCOPE — LAB ONLY" and exits 1 before calling docker or npx.
+  Docker must already be running — this script never installs or starts it.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            show_help
+            exit 0
+            ;;
+        --url)
+            [ $# -ge 2 ] || { echo "Error: --url needs a value." >&2; show_help >&2; exit 1; }
+            URL="$2"; shift 2
+            ;;
+        --url=*)
+            URL="${1#--url=}"; shift
+            ;;
+        --repo)
+            [ $# -ge 2 ] || { echo "Error: --repo needs a value." >&2; show_help >&2; exit 1; }
+            REPO="$2"; shift 2
+            ;;
+        --repo=*)
+            REPO="${1#--repo=}"; shift
+            ;;
+        --scope)
+            [ $# -ge 2 ] || { echo "Error: --scope needs a value." >&2; show_help >&2; exit 1; }
+            SCOPE_FILE="$2"; shift 2
+            ;;
+        --scope=*)
+            SCOPE_FILE="${1#--scope=}"; shift
+            ;;
+        --max|--aggressive)
+            MODE="MAX"; shift
+            ;;
+        --safe)
+            MODE="SAFE"; shift
+            ;;
+        --dry-run)
+            DRY_RUN=1; shift
+            ;;
+        --)
+            shift
+            while [ $# -gt 0 ]; do EXTRA_ARGS+=("$1"); shift; done
+            ;;
+        -*)
+            # Unknown flag: pass it through to Shannon instead of failing,
+            # so future Shannon flags keep working.
+            EXTRA_ARGS+=("$1"); shift
+            ;;
+        *)
+            EXTRA_ARGS+=("$1"); shift
+            ;;
+    esac
+done
+
+if [ -z "$URL" ]; then
+    echo "Error: --url is required." >&2
+    show_help >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Scope check — MUST run before any docker / npx call.
+# Allowed: localhost, 127.0.0.1, 172.20.0.0/16, or a host listed in a scope file.
+# Anything else -> "OUT OF SCOPE — LAB ONLY" on stderr, exit 1.
+# ---------------------------------------------------------------------------
+
+# Pull the host out of a URL: strip scheme, userinfo, path, and port.
+#   http://localhost:5000/shop  ->  localhost
+url_host() {
+    local u="$1"
+    u="${u#*://}"          # strip scheme (http://, https://, ...)
+    u="${u#*@}"            # strip userinfo (user:pass@) if present
+    u="${u%%/*}"           # strip path
+    u="${u%%:*}"           # strip port
+    u="${u#[}"             # strip IPv6 [ (not expected, but be safe)
+    u="${u%]}"
+    # Lowercase the host for comparison.
+    printf '%s' "$u" | tr '[:upper:]' '[:lower:]'
+}
+
+HOST="$(url_host "$URL")"
+
+if [ -z "$HOST" ]; then
+    echo "OUT OF SCOPE — LAB ONLY" >&2
+    echo "Could not read a host from URL: $URL" >&2
+    exit 1
+fi
+
+# True (0) if $1 is a lab host by the built-in rules.
+is_lab_host() {
+    local h="$1"
+    case "$h" in
+        localhost|localhost.localdomain|127.0.0.1)
+            return 0
+            ;;
+    esac
+    # 172.20.0.0/16 means 172.20.<0-255>.<0-255>
+    case "$h" in
+        172.20.*.*)
+            # Make sure the last two parts are really numbers.
+            local rest="${h#172.20.}"
+            case "$rest" in
+                [0-9]*.[0-9]*)
+                    # Reject anything with extra dots or letters.
+                    case "$rest" in
+                        *[^0-9.]*|*.*.*) return 1 ;;
+                        *) return 0 ;;
+                    esac
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# True (0) if $1 (a host) appears in scope file $2.
+# A scope line can be a bare host (localhost), a host:port, or a full URL.
+host_in_scope_file() {
+    local want="$1" file="$2"
+    [ -f "$file" ] || return 1
+    local line entry_host
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Trim spaces and carriage returns; skip blanks and comments.
+        line="$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        entry_host="$(url_host "$line")"
+        if [ "$entry_host" = "$want" ]; then
+            return 0
+        fi
+        # Also allow a scope line that is a URL prefix of our target URL.
+        case "$URL" in
+            "$line"*) return 0 ;;
+        esac
+    done < "$file"
+    return 1
+}
+
+ALLOWED=0
+if is_lab_host "$HOST"; then
+    ALLOWED=1
+else
+    # Scope files to check, in order. An explicit --scope file goes first.
+    # (Script-dir copies are checked too, so it works from any folder.)
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    for f in "$SCOPE_FILE" "./scope.txt" "./scope.example.txt" \
+             "$SCRIPT_DIR/scope.txt" "$SCRIPT_DIR/scope.example.txt" \
+             "$SCRIPT_DIR/../scope.txt" "$SCRIPT_DIR/../scope.example.txt"; do
+        [ -z "$f" ] && continue
+        if host_in_scope_file "$HOST" "$f"; then
+            ALLOWED=1
+            break
+        fi
+    done
+    # If the user named a scope file that does not exist, say so (but the
+    # localhost rules above still apply — this is only a warning).
+    if [ -n "$SCOPE_FILE" ] && [ ! -f "$SCOPE_FILE" ]; then
+        echo "Warning: scope file not found: $SCOPE_FILE (using built-in lab hosts only)" >&2
+    fi
+fi
+
+if [ "$ALLOWED" -ne 1 ]; then
+    echo "OUT OF SCOPE — LAB ONLY" >&2
+    echo "Refusing to run Shannon against: $URL (host: $HOST)" >&2
+    echo "Allowed: localhost, 127.0.0.1, 172.20.0.0/16, or a host in scope.txt" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Build the exact Shannon command (same list in dry-run and real mode).
+# ---------------------------------------------------------------------------
+CMD=(npx @keygraph/shannon@latest start -u "$URL")
+if [ -n "$REPO" ]; then
+    CMD+=(-r "$REPO")
+fi
+if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+    CMD+=("${EXTRA_ARGS[@]}")
+fi
+
+# ---------------------------------------------------------------------------
+# Dry-run: print the command, run NOTHING (no npx, no docker), exit 0.
+# ---------------------------------------------------------------------------
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] Mode: $MODE (MAX is default; --safe for gentle mode)"
+    echo "[dry-run] Target (scope-checked, lab only): $URL"
+    [ -n "$REPO" ] && echo "[dry-run] Repo: $REPO"
+    echo "[dry-run] Command that WOULD run:"
+    printf '  '
+    printf '%q ' "${CMD[@]}"
+    echo
+    echo "[dry-run] Nothing was run. No requests were sent."
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Real run: Docker must already be running, npx must exist.
+# Never install or start Docker from here.
+# ---------------------------------------------------------------------------
+if ! docker info >/dev/null 2>&1; then
+    echo "Error: Docker is not running (or 'docker info' failed)." >&2
+    echo "Start Docker yourself first, then re-run this script." >&2
+    echo "This script never installs or starts Docker for you." >&2
+    exit 2
+fi
+
+if ! command -v npx >/dev/null 2>&1; then
+    echo "Warning: 'npx' was not found on this machine." >&2
+    echo "Install Node.js (which provides npx) and try again." >&2
+    exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# Run Shannon, tee output to a log, then write a short Markdown summary.
+# Reports live in ./reports/ relative to where you run this from.
+# ---------------------------------------------------------------------------
+mkdir -p reports
+STAMP="$(date +%Y-%m-%d-%H%M%S)"
+LOG_FILE="reports/shannon-${STAMP}.log"
+SUMMARY_FILE="reports/shannon-${STAMP}.md"
+
+echo "[shannon-runner] Mode: $MODE"
+echo "[shannon-runner] Target: $URL"
+[ -n "$REPO" ] && echo "[shannon-runner] Repo: $REPO"
+echo "[shannon-runner] Log: $LOG_FILE"
+echo "[shannon-runner] Running:"
+printf '  '
+printf '%q ' "${CMD[@]}"
+echo
+
+# Run it. `tee` keeps a copy on screen AND in the log.
+# The exit code of npx (not tee) is captured via PIPESTATUS.
+"${CMD[@]}" 2>&1 | tee "$LOG_FILE"
+EXIT_CODE="${PIPESTATUS[0]}"
+
+echo "[shannon-runner] Shannon exited with code: $EXIT_CODE"
+
+# Short Markdown summary next to the log.
+{
+    echo "# Shannon run — $STAMP"
+    echo
+    echo "- **Target:** \`$URL\`"
+    echo "- **Repo:** ${REPO:-_(none)_}"
+    echo "- **Mode:** $MODE"
+    echo "- **Exit code:** $EXIT_CODE"
+    echo "- **Log:** \`$LOG_FILE\`"
+    echo "- **Summary:** \`$SUMMARY_FILE\`"
+    echo
+    echo "## Command run"
+    echo
+    echo '```'
+    printf '%q ' "${CMD[@]}"
+    echo
+    echo '```'
+    echo
+    if [ "$EXIT_CODE" -eq 0 ]; then
+        echo "Result: Shannon finished cleanly (exit 0). Read the log for findings."
+    else
+        echo "Result: Shannon exited with code $EXIT_CODE. Read the log for details."
+    fi
+} > "$SUMMARY_FILE"
+
+echo "[shannon-runner] Summary: $SUMMARY_FILE"
+exit "$EXIT_CODE"

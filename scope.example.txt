@@ -1,0 +1,21 @@
+# scope.txt -- LAB TARGETS ONLY
+# ============================
+# Copy this file to scope.txt and edit it for YOUR lab:
+#   cp scope.example.txt scope.txt
+#
+# Only put YOUR OWN local lab targets in scope.txt:
+#   * localhost / 127.0.0.1 (any port)
+#   * Docker labnet hosts 172.20.0.0/16 (see docker/*.yml)
+#
+# NEVER add a real website, a real company, a friend's site,
+# or any host you do not own and run locally.
+# The scope lock (tools/common/scope.py) refuses everything
+# that is not localhost / 127.x.x.x / 172.20.0.0/16 or listed here.
+#
+# One entry per line. Lines starting with # are comments.
+# A full URL, a host:port, or a bare host are all accepted.
+
+http://localhost:3000
+http://localhost:8080
+http://localhost:5000
+127.0.0.1

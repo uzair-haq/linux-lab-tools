@@ -1,0 +1,23 @@
+# DVWA (Damn Vulnerable Web Application) -- lab target 2 (run ONE target at a time)
+# Start:  docker compose -f docker-compose.dvwa.yml up -d
+# Stop:   docker compose -f docker-compose.dvwa.yml down -v
+# Open:   http://localhost:8080  (default login: admin / password -- change it in your lab)
+# Set DVWA security level to "low" first, then raise it as you learn.
+# Lab only. Never expose this port to the internet.
+services:
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    networks:
+      labnet:
+        ipv4_address: 172.20.0.11
+
+networks:
+  labnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

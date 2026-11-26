@@ -1,0 +1,22 @@
+# OWASP Juice Shop -- lab target 1 (run ONE target at a time)
+# Start:  docker compose -f docker-compose.juice.yml up -d
+# Stop:   docker compose -f docker-compose.juice.yml down -v
+# Open:   http://localhost:3000
+# Lab only. Never expose this port to the internet.
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    networks:
+      labnet:
+        ipv4_address: 172.20.0.10
+
+networks:
+  labnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

@@ -1,0 +1,8 @@
+# Lab-only files — never commit these
+scope.txt
+evidence/
+reports/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
