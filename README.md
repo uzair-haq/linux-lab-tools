@@ -71,6 +71,26 @@ docker compose -f docker-compose.juice.yml down -v  # reset the target, fresh st
 - `--dry-run` on every tool prints the plan, loads the payloads, scope-checks,
   and sends **zero** requests. Use it first, every time, on a new target.
 
+## One command: dedsec
+
+Don't want to run 8 tools one by one? `dedsec` runs the whole loop in a
+single command — fuzz → XSS → SQLi → upload → deface-check → logs — and
+writes ONE unified report with the verdict. Shannon is opt-in only.
+
+```bash
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --dry-run
+python3 tools/dedsec/dedsec.py --url http://localhost:5000
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --safe
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --only xss,sqli
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --with-shannon
+# Report: evidence/YYYY-MM-DD-dedsec/DEDSEC-REPORT.md (+ findings.json)
+# Verdict: DEFACED-PROVEN / VULNERABLE / NO VULN FOUND IN LAB
+# Details: tools/dedsec/README.md
+```
+
+Same scope lock, same MAX default, same harmless proof payloads — just one
+command, a DedSec-style banner, colored per-module results, and one report.
+
 ## The 8 tools
 
 All run from the repo root (so they find `payloads/` and `scope.txt`).
