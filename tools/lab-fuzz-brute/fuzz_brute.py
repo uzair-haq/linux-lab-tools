@@ -56,7 +56,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -101,6 +101,73 @@ except ImportError:  # pragma: no cover - safety net only
         """Inline fallback: MAX default."""
         return 100
 
+
+# ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
 
 # ---------------------------------------------------------------------------
 # Optional requests library (nicer API). urllib is the fallback, so the
@@ -225,11 +292,25 @@ def dirs_one(base_url, path, timeout):
     }
 
 
-def dirs_python(base_url, paths, threads, timeout):
+def dirs_python(base_url, paths, threads, timeout, progress=None):
     if threads > 1 and len(paths) > 1:
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            return list(pool.map(lambda p: dirs_one(base_url, p, timeout), paths))
-    return [dirs_one(base_url, p, timeout) for p in paths]
+            futures = {pool.submit(dirs_one, base_url, p, timeout): i
+                       for i, p in enumerate(paths)}
+            results = [None] * len(paths)
+            done = 0
+            for fut in as_completed(futures):
+                results[futures[fut]] = fut.result()
+                done += 1
+                if progress is not None:
+                    progress(done)
+            return results
+    results = []
+    for i, p in enumerate(paths):
+        results.append(dirs_one(base_url, p, timeout))
+        if progress is not None:
+            progress(i + 1)
+    return results
 
 
 def dirs_external(base_url, paths, engine, timeout):
@@ -294,7 +375,7 @@ def dirs_external(base_url, paths, engine, timeout):
 # ---------------------------------------------------------------------------
 # Mode: params
 # ---------------------------------------------------------------------------
-def params_run(base_url, params, threads, timeout):
+def params_run(base_url, params, threads, timeout, progress=None):
     base_status, base_body, _ = http_get(base_url, timeout)
     base_len = len(base_body)
 
@@ -320,9 +401,20 @@ def params_run(base_url, params, threads, timeout):
 
     if threads > 1 and len(params) > 1:
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            results = list(pool.map(one, params))
+            futures = {pool.submit(one, p): i for i, p in enumerate(params)}
+            results = [None] * len(params)
+            done = 0
+            for fut in as_completed(futures):
+                results[futures[fut]] = fut.result()
+                done += 1
+                if progress is not None:
+                    progress(done)
     else:
-        results = [one(p) for p in params]
+        results = []
+        for i, p in enumerate(params):
+            results.append(one(p))
+            if progress is not None:
+                progress(i + 1)
     return base_status, base_len, results
 
 
@@ -350,12 +442,25 @@ def login_one(url, username, password, timeout, delay):
     }
 
 
-def login_run(url, combos, threads, timeout, delay):
+def login_run(url, combos, threads, timeout, delay, progress=None):
     if threads > 1 and len(combos) > 1:
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            return list(pool.map(
-                lambda c: login_one(url, c[0], c[1], timeout, delay), combos))
-    return [login_one(url, u, p, timeout, delay) for u, p in combos]
+            futures = {pool.submit(login_one, url, c[0], c[1], timeout, delay): i
+                       for i, c in enumerate(combos)}
+            results = [None] * len(combos)
+            done = 0
+            for fut in as_completed(futures):
+                results[futures[fut]] = fut.result()
+                done += 1
+                if progress is not None:
+                    progress(done)
+            return results
+    results = []
+    for i, (u, p) in enumerate(combos):
+        results.append(login_one(url, u, p, timeout, delay))
+        if progress is not None:
+            progress(i + 1)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +614,10 @@ def main():
                              "used ONLY if installed; otherwise pure Python.")
     parser.add_argument("--scope-file", default=None,
                         help="Path to scope.txt (default: auto-detected).")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Plain output, no ANSI colors")
+    parser.add_argument("--no-fx", action="store_true",
+                        help="No animations at all, plain fast output")
     args = parser.parse_args()
 
     # --safe wins if both flags are given (gentle beats aggressive).
@@ -516,6 +625,9 @@ def main():
 
     # SCOPE CHECK FIRST -- before any network request, even in dry-run.
     scope_check(args.url, args.scope_file)
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("LAB-FUZZ-BRUTE", "dirs / params / login  //  lab only")
 
     if args.threads is not None:
         threads = args.threads
@@ -597,6 +709,7 @@ def main():
         return 0
 
     # ---- Run for real ----
+    bar = fx.ProgressBar(total=len(items), label="fuzz")
     if args.mode == "dirs":
         engine = "python"
         results = None
@@ -604,31 +717,39 @@ def main():
             results = dirs_external(args.url, items, args.engine, args.timeout)
             if results is not None:
                 engine = args.engine
+                bar.update(len(items))
+                bar.finish()
             else:
                 print(f"[fuzz-brute] {args.engine} not installed or failed -- "
                       "falling back to pure Python.", file=sys.stderr)
         if results is None:
-            results = dirs_python(args.url, items, threads, args.timeout)
+            results = dirs_python(args.url, items, threads, args.timeout,
+                                  progress=bar.update)
+            bar.finish()
         hits = [r for r in results if r["interesting"]]
         for r in results:
             if r["interesting"]:
-                print(f"  HIT  {r['path']:<20} HTTP {r['status']} ({r['length']} bytes)")
-        print(f"[fuzz-brute] done: {len(results)} paths, {len(hits)} interesting "
-              f"(200/301/302/403).")
+                fx.hit(f"  HIT  {r['path']:<20} HTTP {r['status']} ({r['length']} bytes)")
+        print(fx.paint(f"[fuzz-brute] done: {len(results)} paths, {len(hits)} interesting "
+                       f"(200/301/302/403).",
+                       "yellow" if len(hits) > 0 else "green"))
         report, findings = save_evidence(
             "dirs", args.url, threads, delay, engine, results,
             [f"{r['path']} -> HTTP {r['status']}" for r in hits],
             {"engine": engine, "source": source}, dry_run=False, started=started)
 
     elif args.mode == "params":
-        base_status, base_len, results = params_run(args.url, items, threads, args.timeout)
+        base_status, base_len, results = params_run(args.url, items, threads, args.timeout,
+                                                    progress=bar.update)
+        bar.finish()
         hits = [r for r in results if r["changed"]]
         for r in results:
             if r["changed"]:
-                print(f"  CHANGED  ?{r['param']:<18} HTTP {r['status']} "
-                      f"({r['length']} bytes vs baseline {base_len})")
-        print(f"[fuzz-brute] done: {len(results)} params, {len(hits)} changed "
-              f"the response (baseline HTTP {base_status}, {base_len} bytes).")
+                fx.warn(f"  CHANGED  ?{r['param']:<18} HTTP {r['status']} "
+                        f"({r['length']} bytes vs baseline {base_len})")
+        print(fx.paint(f"[fuzz-brute] done: {len(results)} params, {len(hits)} changed "
+                       f"the response (baseline HTTP {base_status}, {base_len} bytes).",
+                       "yellow" if len(hits) > 0 else "green"))
         report, findings = save_evidence(
             "params", args.url, threads, delay, "python", results,
             [f"?{r['param']} -> HTTP {r['status']}, {r['length']} bytes" for r in hits],
@@ -636,12 +757,15 @@ def main():
              "source": source}, dry_run=False, started=started)
 
     else:  # login
-        results = login_run(args.url, items, threads, args.timeout, delay)
+        results = login_run(args.url, items, threads, args.timeout, delay,
+                            progress=bar.update)
+        bar.finish()
         hits = [r for r in results if r["success"]]
         for r in hits:
-            print(f"  HIT  login success: {r['username']} / {r['password']} "
-                  f"(HTTP {r['status']})")
-        print(f"[fuzz-brute] done: {len(results)} combos, {len(hits)} logins worked.")
+            fx.hit(f"  HIT  login success: {r['username']} / {r['password']} "
+                   f"(HTTP {r['status']})")
+        print(fx.paint(f"[fuzz-brute] done: {len(results)} combos, {len(hits)} logins worked.",
+                       "red" if len(hits) > 0 else "green"))
         if hits:
             print("[fuzz-brute] Weak credentials found -- see the report for the fix.")
         report, findings = save_evidence(
@@ -652,6 +776,13 @@ def main():
 
     print(f"[fuzz-brute] report: {report}")
     print(f"[fuzz-brute] findings: {findings}")
+    if args.mode == "login" and len(hits) > 0:
+        fx.hit_flash(f"{len(hits)} login(s) worked -- see the report")
+        print(fx.paint("[fuzz-brute] VERDICT: VULNERABLE", "red"))
+    elif len(hits) > 0:
+        print(fx.paint("[fuzz-brute] VERDICT: INTERESTING PATHS FOUND", "yellow"))
+    else:
+        print(fx.paint("[fuzz-brute] VERDICT: NO VULN FOUND IN LAB", "green"))
     return 0
 
 

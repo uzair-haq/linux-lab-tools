@@ -90,6 +90,45 @@ Verdict ek line me hota hai:
 Colors tab band ho jate hain jab output file me ja raha ho, ya `--no-color`
 se, ya `NO_COLOR=1` env se.
 
+## Look & feel (animations kya hain)
+
+Har tool ab sqlmap / nmap jaisa lagta hai — sab kuch `tools/common/fx.py`
+se aata hai (sirf Python stdlib, koi pip install nahi):
+
+- **Gradient banner** — har tool shuru me apne naam ka bara ASCII banner
+  dikhata hai (hara se neela gradient), dedsec ke sath skull mark bhi.
+- **Matrix intro** — dedsec shuru me ~1 second ki green-char rain
+  dikhata hai (sirf dedsec, sirf terminal pe).
+- **Typewriter tagline** — dedsec ki tagline harf-ba-harf likhi jati hai.
+- **Spinner** — har module ke naam ke sath spinner chalta hai, jaise
+  `[lab-sqli-tester] testing payloads...` — pata chalta hai kaun sa tool
+  kya kar raha hai.
+- **Progress bar** — payload loops me live bar: `[xss] [####----] 45/212
+  (21%) 3.2/s ETA 12s` — kitne payloads ho gaye, kitni speed, kitna time
+  baki. Terminal pe ek hi line update hoti hai, flood nahi hota.
+- **Hit flash** — jab koi vuln milti hai to bold laal `>>>` flash aata hai,
+  taake nazar se na chhote.
+- **Verdict box** — end me bara box: `DEFACED-PROVEN` / `VULNERABLE` /
+  `NO VULN FOUND IN LAB`.
+
+Band karna ho to:
+
+```bash
+# Sirf animations band (colors rehte hain) — plain fast output
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --no-fx
+
+# Sirf colors band
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --no-color
+
+# Dono band — bilkul plain output, jaise pehle tha
+python3 tools/dedsec/dedsec.py --url http://localhost:5000 --no-fx --no-color
+```
+
+Har tool ke apne `--no-fx` / `--no-color` flags bhi hain, aur output file
+me ja raha ho to colors aur animations khud band ho jate hain. Animations
+kabhi attacks ko slow nahi karte — payload loops me koi sleep nahi hai,
+bar zyada se zyada 10 dafa per second update hota hai.
+
 ## Notes
 
 - Target pehle se chal raha hona chahiye — agar shop down hai to dedsec

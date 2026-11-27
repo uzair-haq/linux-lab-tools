@@ -72,6 +72,73 @@ except Exception:  # scope.py not built yet / import failed — inline fallback
         return min(32, (os.cpu_count() or 4) * 4)
 
 
+# ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
 TOOL_NAME = "log-hunter"
 
 # --- Suspicious payload keywords (checked in the path + user-agent + line).
@@ -407,7 +474,14 @@ def main():
     p.add_argument("--dry-run", action="store_true",
                    help="Parse 3 built-in sample lines and show the output. "
                         "No real files needed, nothing written.")
+    p.add_argument("--no-color", action="store_true",
+                   help="Disable ANSI colors")
+    p.add_argument("--no-fx", action="store_true",
+                   help="Disable animations (banner/spinner/progress)")
     args = p.parse_args()
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("LOG-HUNTER", "DFIR log triage  //  lab only")
 
     # MAX is the default. --safe switches to gentle mode.
     aggressive = not args.mode_safe
@@ -485,6 +559,11 @@ def main():
     print_summary(stats, iocs)
     print(f"Report: {report_path}")
     print(f"IOCs:   {iocs_path}")
+    if stats['suspicious'] > 0:
+        fx.hit_flash(f"{stats['suspicious']} suspicious log line(s) -- see the timeline")
+        print(fx.paint("log-hunter VERDICT: SUSPICIOUS ACTIVITY FOUND", "red"))
+    else:
+        print(fx.paint("log-hunter VERDICT: NO VULN FOUND IN LAB", "green"))
     return 0
 
 

@@ -117,6 +117,73 @@ except Exception:  # scope.py missing / broken — inline fallback, same API
             return 100
 
 
+# ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
 # Default thread count comes from the shared helper when available.
 try:
     DEFAULT_THREADS = int(auto_threads())
@@ -169,7 +236,7 @@ def restart_target(compose_file, report_notes):
         return False
     report_notes.append(f"Target stopped responding — restarting it once with: "
                         f"docker compose -f {compose_file} restart")
-    print(f"[!] Target down — restarting once: docker compose -f {compose_file} restart")
+    fx.warn(f"Target down — restarting once: docker compose -f {compose_file} restart")
     try:
         subprocess.run(["docker", "compose", "-f", str(compose_file), "restart"],
                        capture_output=True, text=True, timeout=120)
@@ -331,11 +398,18 @@ def main(argv=None):
     parser.add_argument("--compose", default=None,
                         help="docker compose file, e.g. docker/docker-compose.juice.yml — "
                              "used to restart the target ONCE if it stops responding")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Disable ANSI colors")
+    parser.add_argument("--no-fx", action="store_true",
+                        help="Disable animations (banner/spinner/progress)")
     args = parser.parse_args(argv)
 
     # --- Scope lock FIRST, before any health check, restart, or tool call.
     # check_url_or_exit() prints OUT OF SCOPE — LAB ONLY and exits 1 itself.
     check_url_or_exit(args.url)
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("LAB-NUKE", "full chain: fuzz -> XSS -> SQLi -> upload -> Shannon  //  lab only")
 
     mode = "SAFE" if args.safe else "MAX"
     mode_flag = "--safe" if args.safe else "--max"
@@ -351,6 +425,13 @@ def main(argv=None):
     report_path = report_dir / f"MAX-REPORT-{started.strftime('%Y-%m-%d')}.md"
 
     steps = build_steps(args.url, mode_flag, args.threads, dry_run)
+    # Pass --no-color / --no-fx down to the child tools (they accept them).
+    if args.no_color or args.no_fx:
+        for _name, _cmd in steps:
+            if args.no_color:
+                _cmd.append("--no-color")
+            if args.no_fx:
+                _cmd.append("--no-fx")
     results = []       # per-step dicts for the report
     chain_notes = []   # "CHAIN: <step> succeeded, continuing to next step"
     restart_notes = []  # target-down / restart log lines
@@ -385,7 +466,7 @@ def main(argv=None):
 
     # --- Real run.
     if not health_check(args.url):
-        print("[!] Target is not responding before the first step.")
+        fx.warn("Target is not responding before the first step.")
         if restart_target(args.compose, restart_notes):
             restarted_once = True
             if health_check(args.url):
@@ -402,10 +483,10 @@ def main(argv=None):
 
     try:
         for i, (name, cmd) in enumerate(steps, 1):
-            print(f"--- Step {i}/5: {name} ---")
+            fx.section(f"Step {i}/5: {name}")
             tool_file = tool_file_for(cmd)
             if not tool_file.exists():
-                print(f"[!] Missing sibling tool, skipping: {tool_file}")
+                fx.fail(f"Missing sibling tool, skipping: {tool_file}")
                 chain_notes.append(f"{name}: SKIPPED — tool not found at {tool_file}")
                 results.append({"name": name, "status": "SKIPPED",
                                 "exit_code": None, "command": cmd,
@@ -419,13 +500,28 @@ def main(argv=None):
 
             print(f"    {' '.join(run_cmd)}")
             try:
-                proc = subprocess.run(run_cmd, capture_output=True, text=True)
-                output = (proc.stdout or "") + (proc.stderr or "")
-                exit_code = proc.returncode
+                import threading
+                with fx.Spinner(name, "running..."):
+                    proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, text=True)
+                    _result = {}
+
+                    def _drain():
+                        _out, _err = proc.communicate()
+                        _result["output"] = (_out or "") + (_err or "")
+                        _result["exit_code"] = proc.returncode
+
+                    _t = threading.Thread(target=_drain, daemon=True)
+                    _t.start()
+                    while _t.is_alive():
+                        time.sleep(0.1)
+                    _t.join()
+                output = _result.get("output", "")
+                exit_code = _result.get("exit_code")
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                print(f"[!] {name} failed to start: {e}")
+                fx.fail(f"{name} failed to start: {e}")
                 results.append({"name": name, "status": "ERROR",
                                 "exit_code": None, "command": cmd,
                                 "tail": str(e)})
@@ -440,7 +536,8 @@ def main(argv=None):
                 any_hit = True
                 note = f"CHAIN: {name} succeeded, continuing to next step"
                 chain_notes.append(note)
-                print(f"[+] {note}")
+                fx.ok(note)
+                fx.hit_flash(f"CHAIN: {name} succeeded")
             status = "HIT" if hit else ("OK" if exit_code == 0 else "FAILED")
             print(f"[{name}] exit={exit_code} status={status}")
             print(tail_lines(output, 10))
@@ -450,7 +547,7 @@ def main(argv=None):
 
             # After each step: is the target still up? Restart ONCE if not.
             if i < len(steps) and not health_check(args.url):
-                print("[!] Target stopped responding after this step.")
+                fx.warn("Target stopped responding after this step.")
                 if restarted_once:
                     restart_notes.append("Target stopped responding again — "
                                          "already restarted once, not restarting again.")
@@ -469,7 +566,7 @@ def main(argv=None):
             print()
     except KeyboardInterrupt:
         print()
-        print("[!] Stopped by user (Ctrl+C) — writing a partial report and exiting.")
+        fx.warn("Stopped by user (Ctrl+C) — writing a partial report and exiting.")
         verdict = "TARGET DOWN" if target_down else (
             "DEFACED-PROVEN" if any_defaced else (
                 "VULNERABLE" if any_hit else "NO VULN FOUND IN LAB"))
@@ -497,7 +594,7 @@ def main(argv=None):
                  dry_run=False, started=started, results=results,
                  chain_notes=chain_notes, restart_notes=restart_notes,
                  verdict=verdict)
-    print(f"[lab-nuke] Verdict: {verdict}")
+    fx.verdict_box(verdict)
     print(f"[lab-nuke] Report: {report_path}")
     return 0
 

@@ -95,6 +95,73 @@ except ImportError:  # pragma: no cover - safety net only
 
 
 # ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
+# ---------------------------------------------------------------------------
 # Optional requests library (nicer API). urllib is the fallback, so the
 # tool works on a bare Kali install with no extra packages.
 # ---------------------------------------------------------------------------
@@ -463,6 +530,10 @@ def main():
                         help="Seconds to wait per request (default 10).")
     parser.add_argument("--scope-file", default=None,
                         help="Path to scope.txt (default: auto-detected).")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Plain output, no ANSI colors")
+    parser.add_argument("--no-fx", action="store_true",
+                        help="No animations at all, plain fast output")
     args = parser.parse_args()
 
     # --safe wins if both flags are given (gentle beats aggressive).
@@ -470,6 +541,9 @@ def main():
 
     # SCOPE CHECK FIRST -- before any network request, even in dry-run.
     scope_check(args.url, args.scope_file)
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("UPLOAD-TESTER", "upload bypass, harmless proof  //  lab only")
 
     names, source = load_bypass_names()
     if mode == "safe":
@@ -511,29 +585,43 @@ def main():
         return 0
 
     results = []
+    bar = fx.ProgressBar(total=len(names), label="upload")
     if threads > 1 and len(names) > 1:
         with ThreadPoolExecutor(max_workers=threads) as pool:
             futures = [pool.submit(run_one_attempt, i, name, args.url, args.timeout)
                        for i, name in enumerate(names)]
             for fut in futures:  # keep attempt order in the report
                 results.append(fut.result())
+                bar.update(len(results))
     else:
         for i, name in enumerate(names):
             results.append(run_one_attempt(i, name, args.url, args.timeout))
+            bar.update(len(results))
+    bar.finish()
 
     accepted = [r for r in results if r["success"]]
     reachable = [r for r in results if r.get("reachable")]
     for r in results:
         mark = "ACCEPTED" if r["success"] else "rejected"
-        print(f"  [{r['attempt']:>2}] {r['bypass_name']:<28} HTTP {r['status']} -- {mark}"
-              + (f" reachable={r.get('reachable')}" if r["success"] else ""))
-    print(f"[upload-tester] done: {len(results)} attempts, "
-          f"{len(accepted)} accepted, {len(reachable)} reachable.")
+        line = (f"  [{r['attempt']:>2}] {r['bypass_name']:<28} HTTP {r['status']} -- {mark}"
+                + (f" reachable={r.get('reachable')}" if r["success"] else ""))
+        if r["success"]:
+            fx.hit(line)
+        else:
+            print(line)
+    print(fx.paint(f"[upload-tester] done: {len(results)} attempts, "
+                   f"{len(accepted)} accepted, {len(reachable)} reachable.",
+                   "red" if len(reachable) > 0 else "green"))
 
     report, findings = save_evidence(results, args.url, mode, threads, source,
                                      dry_run=False, started=started)
     print(f"[upload-tester] report: {report}")
     print(f"[upload-tester] findings: {findings}")
+    if len(reachable) > 0:
+        fx.hit_flash(f"{len(reachable)} file(s) reachable -- see the report")
+        print(fx.paint("[upload-tester] VERDICT: VULNERABLE", "red"))
+    else:
+        print(fx.paint("[upload-tester] VERDICT: NO VULN FOUND IN LAB", "green"))
     return 0
 
 

@@ -98,6 +98,74 @@ except Exception:  # scope.py is built by another agent; inline fallback
 
 
 # ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
+
+# ---------------------------------------------------------------------------
 # HTTP layer: requests if available, urllib fallback. No pip installs.
 # ---------------------------------------------------------------------------
 try:
@@ -572,10 +640,17 @@ def main(argv=None):
                         help="Worker threads (default 100 in MAX, 10 in safe)")
     parser.add_argument("--scope", default="scope.txt",
                         help="Scope file passed to the scope gate (default: scope.txt)")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Plain output, no ANSI colors")
+    parser.add_argument("--no-fx", action="store_true",
+                        help="No animations at all, plain fast output")
     args = parser.parse_args(argv)
 
     # --- Scope lock FIRST, before any request (dry-run sends none anyway). ---
     check_url_or_exit(args.url, args.scope)
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("LAB-SQLI-TESTER", "SQL injection  //  lab only")
 
     max_mode = not args.safe  # MAX is the default; --safe opts out.
     mode = "MAX" if max_mode else "safe"
@@ -624,6 +699,7 @@ def main(argv=None):
     # --- Run every field x every payload. Never stop at the first hit. ---
     results = []
     jobs = [(point, payload) for point in points for payload in payloads]
+    bar = fx.ProgressBar(total=len(jobs), label="sqli")
     with ThreadPoolExecutor(max_workers=threads) as pool:
         futures = {
             pool.submit(
@@ -635,6 +711,7 @@ def main(argv=None):
         for future in as_completed(futures):
             try:
                 results.append(future.result())
+                bar.update(len(results))
             except Exception as exc:  # one failed test must not kill the run
                 point, payload = futures[future]
                 results.append({
@@ -645,6 +722,8 @@ def main(argv=None):
                     "baseline_len": baselines[point["kind"] + ":" + point["name"]],
                     "elapsed_s": 0.0, "evidence": f"TEST ERROR: {exc}",
                 })
+                bar.update(len(results))
+    bar.finish()
 
     # --- Boolean-based TRUE vs FALSE pairs (sequential per point). ---
     for point in points:
@@ -662,16 +741,27 @@ def main(argv=None):
         out_dir, args.url, mode, threads, payload_source, points, results
     )
 
-    print(f"[{TOOL_NAME}] done: {len(results)} tests, "
-          f"{vuln_count} vulnerable field(s).")
+    print(fx.paint(f"[{TOOL_NAME}] done: {len(results)} tests, "
+                   f"{vuln_count} vulnerable field(s).",
+                   "red" if vuln_count > 0 else "green"))
     for key in sorted(per_field):
         entry = per_field[key]
         mark = "VULNERABLE" if entry["vulnerable"] else "ok"
-        print(f"  {entry['point']}: {mark} [{', '.join(entry['detections']) or 'none'}]")
+        if entry["vulnerable"]:
+            fx.hit(f"  {entry['point']}: {mark} "
+                   f"[{', '.join(entry['detections']) or 'none'}]")
+        else:
+            fx.ok(f"  {entry['point']}: {mark} "
+                  f"[{', '.join(entry['detections']) or 'none'}]")
         for payload in entry["working_payloads"][:3]:
             print(f"    working payload: {payload}")
     print(f"[{TOOL_NAME}] evidence saved to: {out_dir}")
     print(f"[{TOOL_NAME}] fix: {FIX_TEXT}")
+    if vuln_count > 0:
+        fx.hit_flash(f"{vuln_count} vulnerable field(s) -- see the report")
+    print(fx.paint(f"[{TOOL_NAME}] VERDICT: "
+                   f"{'VULNERABLE' if vuln_count > 0 else 'NO VULN FOUND IN LAB'}",
+                   "red" if vuln_count > 0 else "green"))
     return 0
 
 

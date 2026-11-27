@@ -114,6 +114,75 @@ except Exception:  # scope.py missing / broken — inline fallback, same API
             return 100
 
 
+# ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): gradient banner, matrix intro,
+# typewriter, spinner, progress bar, hit flashes, verdict box.
+# Falls back to plain-text versions if fx.py is missing, so dedsec still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
+
 # Default thread count comes from the shared helper when available.
 try:
     DEFAULT_THREADS = int(auto_threads())
@@ -125,89 +194,12 @@ HIT_WORDS = ("VULNERABLE", "FOUND", "HIT", "DEFACED")
 
 
 # ---------------------------------------------------------------------------
-# Colors — situation-dependent. Disabled by --no-color, NO_COLOR env,
-# or when stdout is not a terminal (piped to a file).
+# Visuals -- all in tools/common/fx.py now (gradient banner, matrix intro,
+# typewriter tagline, spinner, hit flashes, verdict box). The old local
+# Paint class, BANNER and section_header were replaced by fx. The scope
+# lock still runs FIRST in main(), before any of this is printed.
 # ---------------------------------------------------------------------------
-class Paint:
-    """ANSI colors. GREEN = ok/clean, RED = vulnerable/proven,
-    YELLOW = warning/partial, CYAN = info/running, MAGENTA = DedSec
-    branding/headers, DIM = debug/detail."""
-
-    CODES = {
-        "green": "\033[32m",
-        "red": "\033[31m",
-        "yellow": "\033[33m",
-        "cyan": "\033[36m",
-        "magenta": "\033[35m",
-        "dim": "\033[2m",
-        "bold": "\033[1m",
-        "reset": "\033[0m",
-    }
-
-    def __init__(self, enabled):
-        self.enabled = enabled
-
-    def __call__(self, text, color):
-        if not self.enabled or color not in self.CODES:
-            return text
-        return f"{self.CODES[color]}{text}{self.CODES['reset']}"
-
-    def line(self, text, color):
-        print(self(text, color))
-
-
-# Set once in main(); module-level so helpers can use it.
-PAINT = Paint(False)
-SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
-
-def color_enabled(no_color_flag):
-    """Color only on a real terminal, unless --no-color or NO_COLOR says no."""
-    if no_color_flag:
-        return False
-    if os.environ.get("NO_COLOR") is not None:
-        return False
-    return sys.stdout.isatty()
-
-
-# ---------------------------------------------------------------------------
-# The banner — plain ASCII block letters, drawn here, no copied logo.
-# ---------------------------------------------------------------------------
-BANNER = r"""
- ####  ##### ####   #### #####  ####
- #   # #     #   # #     #     #
- #   # ####  #   #  ###  ####  #
- #   # #     #   #     # #     #
- ####  ##### ####  ####  #####  ####
-
-      .--.
-     ( o)(o )      lab only // scope locked
-      \ -- /
-       '--'
-"""
-
 BANNER_TAGLINE = "one command. full lab loop. nothing leaves localhost."
-
-
-def print_banner():
-    PAINT.line(BANNER.rstrip("\n"), "magenta")
-    PAINT.line(BANNER_TAGLINE, "dim")
-    print()
-
-
-def section_header(title, subtitle=""):
-    """A bordered box with the tool name, so you can see which tool is
-    doing what."""
-    bar = "═" * 62
-    PAINT.line(f"╔{bar}╗", "magenta")
-    head = f"║  {title}"
-    head = head + " " * max(1, 63 - len(head)) + "║"
-    PAINT.line(head, "magenta")
-    if subtitle:
-        sub = f"║  {subtitle}"
-        sub = sub + " " * max(1, 63 - len(sub)) + "║"
-        PAINT.line(sub, "dim")
-    PAINT.line(f"╚{bar}╝", "magenta")
 
 
 # ---------------------------------------------------------------------------
@@ -232,27 +224,109 @@ def tail_lines(text, n=8):
     return "\n".join(lines[-n:])
 
 
-def run_with_spinner(cmd, label):
-    """Run a command, capturing its output, with a spinner next to the
-    module's real name while it runs. Returns (exit_code, output).
-    When output is piped (not a terminal), no spinner — just a plain line."""
-    if sys.stdout.isatty() and PAINT.enabled:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        i = 0
-        while proc.poll() is None:
-            frame = SPINNER_FRAMES[i % len(SPINNER_FRAMES)]
-            sys.stdout.write(f"\r  {frame} [{label}] running... ")
-            sys.stdout.flush()
-            time.sleep(0.12)
-            i += 1
-        out, _ = proc.communicate()
-        sys.stdout.write("\r" + " " * 60 + "\r")
-        sys.stdout.flush()
-        return proc.returncode, out or ""
-    # Not a terminal: no spinner, no escape codes, just run it.
-    print(f"  [{label}] running...")
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_module(cmd, label):
+    """Run one module and return (exit_code, output).
+
+    On a real terminal with fx on: run the child on a pty and stream its
+    output live, so the child's own banner / progress bar / colors render
+    exactly as if you ran the tool directly (live progress passthrough).
+    The returned output is cleaned (ANSI stripped, progress redraws
+    collapsed) so parsers and report tails stay readable.
+    Anything else (piped output, --no-fx, --no-color): capture the output
+    with an fx.Spinner next to the module's real name.
+    Falls back to capture mode if the pty path fails for any reason.
+    """
+    if fx.fx_enabled() and sys.stdout.isatty():
+        try:
+            return _run_pty(cmd, label)
+        except Exception:
+            pass  # fall through to capture mode
+    return _run_capture(cmd, label)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-Z]")
+
+
+def _clean_terminal_output(text):
+    """Strip ANSI codes and collapse \\r progress redraws (keep the last
+    segment of each line) so the parsed output and report tails stay
+    readable. The LIVE display is unaffected -- it already streamed raw.
+
+    NOTE: a pty turns every newline into \\r\\n (ONLCR), so normalize
+    those FIRST -- otherwise every line would collapse to empty.
+    """
+    text = _ANSI_RE.sub("", text)
+    text = text.replace("\r\n", "\n")
+    lines = []
+    for line in text.split("\n"):
+        if "\r" in line:
+            line = line.rsplit("\r", 1)[-1]
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _run_pty(cmd, label):
+    """Run cmd on a pty, streaming its raw output to our terminal live."""
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    # Give the child our terminal size, so its banner and progress bar lay
+    # out right (otherwise the pty reports 0x0 and everything compresses).
+    try:
+        import fcntl
+        import shutil
+        import struct
+        import termios
+        cols, rows = shutil.get_terminal_size(fallback=(80, 24))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+    except Exception:
+        pass
+    proc = subprocess.Popen(cmd, stdout=slave, stderr=slave,
+                            stdin=subprocess.DEVNULL, close_fds=True)
+    os.close(slave)
+    out = bytearray()
+    try:
+        while True:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            if proc.poll() is not None:
+                # Drain whatever is left, then stop.
+                try:
+                    while True:
+                        chunk = os.read(master, 65536)
+                        if not chunk:
+                            break
+                        out += chunk
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                except OSError:
+                    pass
+                break
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+    proc.wait()
+    return proc.returncode, _clean_terminal_output(
+        out.decode("utf-8", errors="replace"))
+
+
+def _run_capture(cmd, label):
+    """Capture the child's output with a spinner next to its name."""
+    with fx.Spinner(label, "running..."):
+        proc = subprocess.run(cmd, capture_output=True, text=True)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
@@ -367,32 +441,39 @@ def build_steps(args):
     base = args.url.rstrip("/")
     mode_flag = "--safe" if args.safe else "--max"
     dry = ["--dry-run"] if args.dry_run else []
+    # Pass the visual flags down so every child tool renders the same way
+    # dedsec does (children accept --no-color / --no-fx after the fx wiring).
+    extra = []
+    if args.no_color:
+        extra += ["--no-color"]
+    if args.no_fx:
+        extra += ["--no-fx"]
     threads = str(args.threads)
     py = sys.executable
 
     def fuzz_cmd(a):
         return [py, str(TOOLS_DIR / "lab-fuzz-brute" / "fuzz_brute.py"),
                 "--url", base, "--mode", "dirs",
-                mode_flag, "--threads", threads] + dry
+                mode_flag, "--threads", threads] + dry + extra
 
     def xss_cmd(a):
         return [py, str(TOOLS_DIR / "lab-xss-tester" / "xss_tester.py"),
                 "--url", a.xss_url or base,
-                mode_flag, "--threads", threads] + dry
+                mode_flag, "--threads", threads] + dry + extra
 
     def sqli_cmd(a):
         return [py, str(TOOLS_DIR / "lab-sqli-tester" / "sqli_tester.py"),
                 "--url", a.sqli_url or f"{base}/login",
-                mode_flag, "--threads", threads] + dry
+                mode_flag, "--threads", threads] + dry + extra
 
     def upload_cmd(a):
         return [py, str(TOOLS_DIR / "upload-tester" / "upload_tester.py"),
                 "--url", a.upload_url or f"{base}/upload",
-                mode_flag, "--threads", threads] + dry
+                mode_flag, "--threads", threads] + dry + extra
 
     def deface_cmd(a):
         cmd = [py, str(TOOLS_DIR / "deface-watch" / "deface_watch.py"),
-               "--url", base, "--once", mode_flag] + dry
+               "--url", base, "--once", mode_flag] + dry + extra
         if a.watch_dir:
             cmd += ["--watch-dir", a.watch_dir]
         if a.log:
@@ -403,7 +484,7 @@ def build_steps(args):
         if not a.log and not a.log_dir:
             return None  # no log source — skip, do not fake a timeline
         cmd = [py, str(TOOLS_DIR / "log-hunter" / "log_hunter.py"),
-               mode_flag, "--out", str(a._dedsec_dir / "log-hunter")] + dry
+               mode_flag, "--out", str(a._dedsec_dir / "log-hunter")] + dry + extra
         for log in (a.log or []):
             cmd += ["--log", log]
         if a.log_dir:
@@ -412,7 +493,7 @@ def build_steps(args):
 
     def shannon_cmd(a):
         cmd = [str(TOOLS_DIR / "shannon-runner" / "shannon-runner"),
-               "--url", base, mode_flag] + dry
+               "--url", base, mode_flag] + dry + extra
         if a.repo:
             cmd += ["--repo", a.repo]
         return cmd
@@ -572,6 +653,9 @@ def main(argv=None):
     parser.add_argument("--no-color", action="store_true",
                         help="Plain output, no ANSI colors (also set by NO_COLOR env, "
                              "or automatically when piped to a file)")
+    parser.add_argument("--no-fx", action="store_true",
+                        help="No animations at all (no banner matrix, no spinner, "
+                             "no progress bars) — plain fast output")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS,
                         help=f"Threads to pass to the attack modules (default: {DEFAULT_THREADS})")
     parser.add_argument("--watch-dir", default=None,
@@ -597,8 +681,7 @@ def main(argv=None):
     # OUT OF SCOPE — LAB ONLY and exits 1 itself.
     check_url_or_exit(args.url)
 
-    global PAINT
-    PAINT = Paint(color_enabled(args.no_color))
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
 
     # --- Which modules run?
     only = None
@@ -627,11 +710,13 @@ def main(argv=None):
     findings_path = report_dir / "findings.json"
 
     # --- Banner + scope line (scope already passed above).
-    print_banner()
-    PAINT.line(f"[dedsec] Scope: OK — {args.url} is a lab target.", "green")
-    PAINT.line(f"[dedsec] Mode: {mode}  |  Threads: {args.threads}", "cyan")
+    fx.matrix_line()
+    fx.banner("DEDSEC", "lab only // scope locked", skull=True)
+    fx.typewriter(BANNER_TAGLINE, speed=0.015, color="dim")
+    fx.ok(f"Scope: OK — {args.url} is a lab target.")
+    fx.info(f"Mode: {mode}  |  Threads: {args.threads}")
     if dry_run:
-        PAINT.line("[dedsec] DRY-RUN — showing the plan, running nothing.", "yellow")
+        fx.warn("DRY-RUN — showing the plan, running nothing.")
     print()
 
     steps = build_steps(args)
@@ -662,7 +747,7 @@ def main(argv=None):
                                 "tail": "", "fix": FIX_ADVICE.get(key, "")})
                 continue
             print(f"  Step {i}/{len(selected)}: {name}")
-            print(PAINT(f"    {' '.join(cmd)}", "dim"))
+            print(fx.paint(f"    {' '.join(cmd)}", "dim"))
             results.append({"key": key, "name": name, "label": label,
                             "status": "DRY-RUN", "summary": "planned, not run",
                             "exit_code": None, "command": cmd,
@@ -675,28 +760,28 @@ def main(argv=None):
                      threads=args.threads, dry_run=True, started=started,
                      results=results, verdict="NO VULN FOUND IN LAB", notes=notes)
         print()
-        PAINT.line(f"[dedsec] Dry-run report skeleton: {report_path}", "cyan")
+        fx.info(f"Dry-run report skeleton: {report_path}")
         print("[dedsec] Nothing was run. No requests were sent.")
         return 0
 
     # --- Real run: health check first. A dead target makes every module
     # fail and the verdict meaningless, so stop here with a clear message.
     if not health_check(args.url):
-        PAINT.line(f"[dedsec] Target is not responding: {args.url}", "red")
+        fx.fail(f"Target is not responding: {args.url}")
         print("Start your lab shop first, then re-run dedsec. "
               "Example: cd ~/lab/secure-shop/shop-v1-vulnerable && "
               "docker compose up -d")
         return 1
-    PAINT.line("[dedsec] Target is up. Starting the loop.", "green")
+    fx.ok("Target is up. Starting the loop.")
     print()
 
     try:
         for i, (key, name, label, builder, parser_fn) in enumerate(selected, 1):
-            section_header(f"[{label}]", f"step {i}/{len(selected)} — {name}")
+            fx.section(f"[{label}]", f"step {i}/{len(selected)} — {name}")
             cmd = builder(args)
             if cmd is None:
-                PAINT.line(f"[{label}] SKIPPED — no --log / --log-dir given, "
-                           "so there is no timeline to build.", "yellow")
+                fx.warn(f"[{label}] SKIPPED — no --log / --log-dir given, "
+                        "so there is no timeline to build.")
                 notes.append("logs: skipped — no --log or --log-dir given.")
                 results.append({"key": key, "name": name, "label": label,
                                 "status": "SKIPPED",
@@ -708,7 +793,7 @@ def main(argv=None):
 
             tool_file = tool_file_for(cmd)
             if not tool_file.exists():
-                PAINT.line(f"[{label}] SKIPPED — tool not found: {tool_file}", "yellow")
+                fx.warn(f"[{label}] SKIPPED — tool not found: {tool_file}")
                 notes.append(f"{key}: skipped — tool not found at {tool_file}")
                 results.append({"key": key, "name": name, "label": label,
                                 "status": "SKIPPED",
@@ -723,13 +808,13 @@ def main(argv=None):
             if tool_file.name == "shannon-runner" and not tool_file.stat().st_mode & 0o111:
                 run_cmd = ["bash", str(tool_file)] + cmd[1:]
 
-            print(PAINT(f"  $ {' '.join(run_cmd)}", "dim"))
+            print(fx.paint(f"  $ {' '.join(run_cmd)}", "dim"))
             try:
-                exit_code, output = run_with_spinner(run_cmd, label)
+                exit_code, output = run_module(run_cmd, label)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                PAINT.line(f"[{label}] ERROR — failed to start: {e}", "red")
+                fx.fail(f"[{label}] ERROR — failed to start: {e}")
                 results.append({"key": key, "name": name, "label": label,
                                 "status": "ERROR", "summary": str(e),
                                 "exit_code": None, "command": cmd,
@@ -743,10 +828,12 @@ def main(argv=None):
             if hit:
                 any_hit = True
             color = status_color(status)
-            PAINT.line(f"[{label}] {status} — {summary}", color)
+            print(fx.paint(f"[{label}] {status} — {summary}", color))
+            if status == "HIT":
+                fx.hit_flash(f"[{label}] HIT — {summary}")
             tail = tail_lines(output, 6)
             if tail:
-                print(PAINT(tail, "dim"))
+                print(fx.paint(tail, "dim"))
             results.append({"key": key, "name": name, "label": label,
                             "status": status, "summary": summary,
                             "exit_code": exit_code, "command": cmd,
@@ -755,8 +842,8 @@ def main(argv=None):
             print()
     except KeyboardInterrupt:
         print()
-        PAINT.line("[dedsec] Stopped by user (Ctrl+C) — writing a partial "
-                   "report and exiting.", "yellow")
+        fx.warn("[dedsec] Stopped by user (Ctrl+C) — writing a partial "
+                "report and exiting.")
         verdict = ("DEFACED-PROVEN" if any_defaced else
                    "VULNERABLE" if any_hit else "NO VULN FOUND IN LAB")
         for key, name, label, _builder, _parser in selected[len(results):]:
@@ -768,7 +855,7 @@ def main(argv=None):
                      threads=args.threads, dry_run=False, started=started,
                      results=results, verdict=verdict,
                      notes=notes + ["Stopped by user (Ctrl+C) — partial report."])
-        PAINT.line(f"[dedsec] Partial report: {report_path}", "cyan")
+        fx.info(f"Partial report: {report_path}")
         return 130
 
     # --- Verdict (one of the three, in priority order).
@@ -787,11 +874,9 @@ def main(argv=None):
                  results=results, verdict=verdict, notes=notes)
 
     print()
-    vcolor = "red" if verdict == "DEFACED-PROVEN" else (
-        "red" if verdict == "VULNERABLE" else "green")
-    PAINT.line(f"[dedsec] Verdict: {verdict}", vcolor)
-    PAINT.line(f"[dedsec] Report: {report_path}", "cyan")
-    PAINT.line(f"[dedsec] Findings: {findings_path}", "cyan")
+    fx.verdict_box(verdict)
+    fx.info(f"Report: {report_path}")
+    fx.info(f"Findings: {findings_path}")
     return 0
 
 

@@ -91,6 +91,12 @@ python3 tools/dedsec/dedsec.py --url http://localhost:5000 --with-shannon
 Same scope lock, same MAX default, same harmless proof payloads — just one
 command, a DedSec-style banner, colored per-module results, and one report.
 
+Look & feel: every tool now has the hacking-tool look — gradient ASCII
+banner, spinner with the live module name, live progress bar with payload
+counter + rate + ETA, `[!]` red hit flashes, and a big verdict box at the
+end. `--no-fx` turns all animations off (plain fast output), `--no-color`
+turns colors off; both are automatic when output is piped.
+
 ## The 8 tools
 
 All run from the repo root (so they find `payloads/` and `scope.txt`).

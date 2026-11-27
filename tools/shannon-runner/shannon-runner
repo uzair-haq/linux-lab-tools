@@ -36,6 +36,8 @@ REPO=""
 SCOPE_FILE=""
 MODE="MAX"
 DRY_RUN=0
+NO_COLOR_FLAG=0
+NO_FX=0
 EXTRA_ARGS=()   # anything else is passed straight through to the npx command
 
 # ---------------------------------------------------------------------------
@@ -61,6 +63,8 @@ OPTIONS:
   --dry-run          Print the exact npx command that WOULD run and exit 0.
                      Runs NOTHING, sends no requests, never calls npx/docker.
                      The scope check still runs first.
+  --no-color         Disable ANSI colors in the banner/output.
+  --no-fx            Disable banner animation (banner is printed plain).
   --scope <file>     Scope file to read extra allowed hosts from.
                      Default: ./scope.txt, then ./scope.example.txt (if present).
   --help, -h         Show this help and exit.
@@ -121,6 +125,12 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run)
             DRY_RUN=1; shift
+            ;;
+        --no-color)
+            NO_COLOR_FLAG=1; shift
+            ;;
+        --no-fx)
+            NO_FX=1; shift
             ;;
         --)
             shift
@@ -250,6 +260,29 @@ if [ "$ALLOWED" -ne 1 ]; then
     echo "Refusing to run Shannon against: $URL (host: $HOST)" >&2
     echo "Allowed: localhost, 127.0.0.1, 172.20.0.0/16, or a host in scope.txt" >&2
     exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Banner — printed AFTER the scope check, before any docker/npx call.
+# Colors only on a real terminal, unless --no-color or NO_COLOR says no.
+# --no-fx disables animation (this banner is static, so it just prints).
+# ---------------------------------------------------------------------------
+USE_COLOR=0
+if [ "$NO_COLOR_FLAG" -eq 0 ] && [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
+    USE_COLOR=1
+fi
+if [ "$USE_COLOR" -eq 1 ]; then
+    printf '\033[32m+--------------------------------------------+\033[0m\n'
+    printf '\033[32m|\033[0m                                            \033[32m|\033[0m\n'
+    printf '\033[32m|\033[0m  \033[1;32mSHANNON // AI pentester  //  lab only\033[0m     \033[32m|\033[0m\n'
+    printf '\033[32m|\033[0m                                            \033[32m|\033[0m\n'
+    printf '\033[32m+--------------------------------------------+\033[0m\n'
+else
+    printf '+--------------------------------------------+\n'
+    printf '|                                            |\n'
+    printf '|  SHANNON // AI pentester  //  lab only     |\n'
+    printf '|                                            |\n'
+    printf '+--------------------------------------------+\n'
 fi
 
 # ---------------------------------------------------------------------------

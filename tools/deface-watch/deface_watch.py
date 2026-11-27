@@ -83,6 +83,73 @@ except Exception:  # scope.py not built yet / import failed — inline fallback
         return min(32, (os.cpu_count() or 4) * 4)
 
 
+# ---------------------------------------------------------------------------
+# Visual layer (tools/common/fx.py): banner, spinner, progress bar.
+# Falls back to plain-text versions if fx.py is missing, so the tool still
+# works exactly as before (only the colors/animations go).
+# ---------------------------------------------------------------------------
+try:
+    from common import fx
+    HAVE_FX = True
+except Exception:  # fx.py missing -- plain fallback
+    HAVE_FX = False
+
+    class _FxBar:
+        """No-op ProgressBar / Spinner when fx.py is missing."""
+
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label") or (
+                args[0] if args and isinstance(args[0], str) else "working")
+
+        def update(self, *args, **kwargs):
+            return None
+
+        def finish(self, final=None):
+            if final:
+                print(final)
+
+        def start(self):
+            print(f"  [{self.label}] running...")
+            return self
+
+        def stop(self, final=None):
+            if final:
+                print(final)
+
+        def __enter__(self):
+            return self.start()
+
+        def __exit__(self, *exc):
+            return False
+
+    class _NoFx:
+        """Plain-text fx when tools/common/fx.py is missing."""
+
+        def __getattr__(self, name):
+            if name == "paint":
+                return lambda text, _color: text
+            if name in ("ProgressBar", "Spinner"):
+                return _FxBar
+            if name in ("ok", "hit", "warn", "info", "fail"):
+                tags = {"ok": "+", "hit": "!", "warn": "~",
+                        "info": "*", "fail": "x"}
+                return lambda text: print(f"[{tags[name]}] {text}")
+            if name == "hit_flash":
+                return lambda text: print(f">>> {text} <<<")
+            if name == "section":
+                return lambda title, subtitle=None: print(f"// {title}")
+            if name == "verdict_box":
+                return lambda verdict: print(f"VERDICT: {verdict}")
+            if name == "banner":
+                def _banner(title, subtitle=None, skull=False):
+                    print(title)
+                    if subtitle:
+                        print(subtitle)
+                return _banner
+            return lambda *args, **kwargs: None
+
+    fx = _NoFx()
+
 TOOL_NAME = "deface-watch"
 
 # inotify event masks (from <sys/inotify.h>) — used only if libc has inotify.
@@ -249,6 +316,7 @@ class Watcher:
         last 50 log lines) + record it for report.md."""
         stamp = time.strftime("%H:%M:%S")
         self.alerts.append({"time": stamp, "title": title, "detail": detail})
+        fx.hit_flash(title)
         print()
         print("=" * 60)
         print(f"!!! ALERT [{stamp}] — {title} !!!")
@@ -353,6 +421,10 @@ def main():
                         "no network request, exit 0")
     p.add_argument("--scope-file",
                    help="Optional scope file passed to the scope checker")
+    p.add_argument("--no-color", action="store_true",
+                   help="Disable ANSI colors")
+    p.add_argument("--no-fx", action="store_true",
+                   help="Disable animations (banner/spinner/progress)")
     args = p.parse_args()
 
     # MAX is the default. --safe switches to gentle mode.
@@ -363,6 +435,9 @@ def main():
 
     # ---- HARD SCOPE LOCK: before ANY request, even in --dry-run. ----
     check_url_or_exit(args.url, args.scope_file)
+
+    fx.configure_fx(no_color=args.no_color, no_fx=args.no_fx)
+    fx.banner("DEFACE-WATCH", "homepage + web root watcher  //  lab only")
 
     out_dir = evidence_dir(TOOL_NAME)
     mode = "MAX" if aggressive else "SAFE"
@@ -433,6 +508,11 @@ def main():
         watcher.log("Single check done (--once). No changes vs baseline "
                     "(baseline IS this check). Exiting.")
         watcher.close()
+        _n_once = len(watcher.alerts)
+        if _n_once > 0:
+            print(fx.paint(f"deface-watch VERDICT: DEFACEMENT SIGNALS -- {_n_once} alert(s)", "red"))
+        else:
+            print(fx.paint("deface-watch VERDICT: CLEAN -- no changes detected", "green"))
         return 0
 
     print("Watching... press Ctrl+C to stop cleanly.")
@@ -513,6 +593,11 @@ def main():
 
     print(f"Done. {watcher.checks} checks, {len(watcher.alerts)} alert(s).")
     print(f"Report: {watcher.report_path}")
+    _n = len(watcher.alerts)
+    if _n > 0:
+        print(fx.paint(f"deface-watch VERDICT: DEFACEMENT SIGNALS -- {_n} alert(s)", "red"))
+    else:
+        print(fx.paint("deface-watch VERDICT: CLEAN -- no changes detected", "green"))
     return 0
 
 
